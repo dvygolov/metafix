@@ -2,15 +2,19 @@
 Verification: is the file free of generator/editor provenance, and does it
 actually look like the donor it claims to be?
 
-Nine checks, non-zero exit on failure. Works with the exiftool binary when
-present and falls back to the pure-Python engine otherwise.
+Checks are grouped so that a failure names the thing that is wrong:
+metadata markers, identity, structure, dimensions, dates, thumbnail.
+Works with the exiftool binary when present and degrades to the pure-Python
+engine otherwise (and says so).
 """
 
 from __future__ import annotations
 
 import datetime as dt
+import io
 import json
 import re
+import shutil
 import subprocess
 from pathlib import Path
 from typing import Optional
@@ -18,17 +22,23 @@ from typing import Optional
 from . import exif_tiff as E
 from . import jpeg_segments as J
 from . import png_chunks as P
+from . import thumbnail as TH
 
 BAD_SOFTWARE = re.compile(
-    r"exiftool|photoshop|lightroom|gimp|pillow|imagemagick|magick|ffmpeg|"
-    r"midjourney|dall|stable\s*diffusion|firefly|nano\s*banana|gemini|openai|"
-    r"generat|screenshot|paint\.net|canva|snapseed|pixlr|photoscape",
+    r"\bexiftool\b|\bphotoshop\b|\blightroom\b|\bgimp\b|\bpillow\b|imagemagick|"
+    r"\bmagick\b|\bffmpeg\b|midjourney|dall[\s-]?e|stable\s*diffusion|firefly|"
+    r"nano\s*banana|gemini|openai|generat(e|ed|ing|or)|screenshot|paint\.net|"
+    r"canva|snapseed|pixlr|photoscape|affinity|capture\s*one|darktable|"
+    r"rawtherapee|topaz|upscayl|remini",
     re.I,
 )
 AI_SOURCE = "trainedAlgorithmicMedia"
+THUMB_GRID_LIMIT = 25.0
 
 
 def _exiftool_json(path: Path) -> Optional[dict]:
+    if not shutil.which("exiftool"):
+        return None
     try:
         out = subprocess.run(
             ["exiftool", "-a", "-G1", "-s", "-j", "-struct", str(path)],
@@ -37,6 +47,32 @@ def _exiftool_json(path: Path) -> Optional[dict]:
         data = json.loads(out)
         return data[0] if data else None
     except Exception:
+        return None
+
+
+def _first(tags: dict, *names: str) -> Optional[str]:
+    """exiftool groups vary (`EXIF:` vs `ExifIFD:`), so match by tag name."""
+    for name in names:
+        for key, value in tags.items():
+            if key.split(":")[-1] == name and value not in (None, ""):
+                return str(value)
+    return None
+
+
+def _parse_dt(value: Optional[str]) -> Optional[dt.datetime]:
+    if not value:
+        return None
+    s = str(value).strip()
+    for fmt in ("%Y:%m:%d %H:%M:%S", "%Y:%m:%d %H:%M:%S.%f",
+                "%Y-%m-%d %H:%M:%S", "%Y-%m-%d"):
+        try:
+            return dt.datetime.strptime(s, fmt)
+        except ValueError:
+            pass
+    iso = s[:-1] if s.endswith("Z") else s
+    try:
+        return dt.datetime.fromisoformat(iso).replace(tzinfo=None)
+    except ValueError:
         return None
 
 
@@ -53,82 +89,127 @@ def _donor_order(donor: Optional[dict]) -> Optional[dict]:
     return None
 
 
+def _thumb_grid(im, n: int = 6):
+    gm = im.convert("RGB").resize((n, n))
+    return [gm.getpixel((x, y)) for y in range(n) for x in range(n)]
+
+
 def check(path: Path, donor: Optional[dict] = None,
           require_exif: bool = False) -> dict:
     res = {"ok": True, "errors": [], "warnings": [], "info": {}}
-    raw = path.read_bytes()
-    is_png, is_jpeg = raw[:8] == P.SIG, raw[:2] == b"\xff\xd8"
 
-    if is_jpeg:
-        segs = J.parse(raw)
-        if any(s.marker == J.APP11 and J.is_c2pa(s.payload) for s in segs):
-            res["errors"].append("C2PA/JUMBF manifest present")
-        res["info"]["segments"] = [f"APP{s.marker - 0xE0}:{J.classify(s.payload)}"
-                                   for s in segs if s.is_app and s.marker != J.SOS]
-        exif_seg = J.find_exif_segment(raw)
-    elif is_png:
-        chunks = P.parse(raw)
-        if any(c.ctype == b"caBX" for c in chunks):
-            res["errors"].append("C2PA 'caBX' chunk present")
-        res["info"]["chunks"] = [c.ctype.decode() for c in chunks if c.ctype != b"IDAT"]
-        exif_chunk = next((c for c in chunks if c.ctype == b"eXIf"), None)
-        exif_seg = None
-        if exif_chunk:
-            class _S:
-                payload = b"Exif\x00\x00" + exif_chunk.data
-            exif_seg = _S()
-    else:
-        res["errors"].append("unsupported file type")
+    try:
+        raw = path.read_bytes()
+    except OSError as exc:
+        res["errors"].append(f"cannot read file: {exc}")
+        res["ok"] = False
         return res
 
-    tags = _exiftool_json(path) or {}
-    ai_flagged = False
-    if AI_SOURCE in " ".join(str(v) for v in tags.values()):
-        res["errors"].append("XMP DigitalSourceType marks the file as AI-generated")
-        ai_flagged = True
-    for k, v in tags.items():
-        if isinstance(v, str) and BAD_SOFTWARE.search(v) and k.split(":")[-1] in (
-                "Software", "CreatorTool", "UserComment", "Comment",
-                "ImageDescription", "History"):
-            res["errors"].append(f"editor/generator signature in {k}: {v!r}")
+    is_png, is_jpeg = raw[:8] == P.SIG, raw[:2] == b"\xff\xd8"
+    if not (is_png or is_jpeg):
+        res["errors"].append(f"unsupported file type ({len(raw)} bytes)")
+        res["ok"] = False
+        return res
+
+    # ---- container level ------------------------------------------------
+    exif_seg = None
+    xmp_payloads: list[bytes] = []
+    try:
+        if is_jpeg:
+            segs = J.parse(raw)
+            if not any(s.marker == J.SOS for s in segs):
+                res["errors"].append("malformed JPEG: no scan data (truncated or bogus segment length)")
+            if any(s.marker == J.APP11 and J.is_c2pa(s.payload) for s in segs):
+                res["errors"].append("C2PA/JUMBF manifest present")
+            xmp_payloads = [s.payload for s in segs if s.marker == J.APP1 and J.is_xmp(s.payload)]
+            res["info"]["segments"] = [f"APP{s.marker - 0xE0}:{J.classify(s.payload)}"
+                                       for s in segs if s.is_app and s.marker != J.SOS]
+            exif_seg = J.find_exif_segment(raw)
+        else:
+            chunks = P.parse(raw)
+            types = {c.ctype for c in chunks}
+            if b"IHDR" not in types or b"IEND" not in types:
+                res["errors"].append("malformed PNG: missing IHDR or IEND chunk")
+            if any(c.ctype == b"caBX" for c in chunks):
+                res["errors"].append("C2PA 'caBX' chunk present")
+            if any(c.ctype == b"iCCP" for c in chunks):
+                res["errors"].append("PNG still carries an ICC profile (iCCP)")
+            xmp_payloads = [c.data for c in chunks
+                            if c.ctype == b"iTXt" and c.data.startswith(b"XML:com.adobe.xmp")]
+            res["info"]["chunks"] = [c.ctype.decode() for c in chunks if c.ctype != b"IDAT"]
+            chunk = next((c for c in chunks if c.ctype == b"eXIf"), None)
+            if chunk:
+                class _S:
+                    payload = b"Exif\x00\x00" + chunk.data
+                exif_seg = _S()
+    except Exception as exc:
+        res["errors"].append(f"broken container: {exc}")
+        res["ok"] = False
+        return res
+
+    # ---- textual provenance --------------------------------------------
+    tags = _exiftool_json(path)
+    if tags is None:
+        res["warnings"].append("exiftool not available: structural checks are reduced")
+
+    t = tags or {}
+    source_type = _first(t, "DigitalSourceType")
+    if source_type and AI_SOURCE in source_type:
+        res["errors"].append("DigitalSourceType marks the file as AI-generated")
+    elif any(AI_SOURCE in v for k, v in t.items()
+             if k.split(":")[-1] == "DigitalSourceType"):
+        res["errors"].append("DigitalSourceType marks the file as AI-generated")
+
+    for key, value in t.items():
+        if not isinstance(value, str):
+            continue
+        name = key.split(":")[-1]
+        if name in ("Software", "CreatorTool", "UserComment", "Comment",
+                    "ImageDescription", "Creator", "History"):
+            if BAD_SOFTWARE.search(value):
+                res["errors"].append(f"editor/generator signature in {key}: {value!r}")
+
     if is_png:
         for k, v in P.text_values(raw).items():
             if BAD_SOFTWARE.search(str(v)) or BAD_SOFTWARE.search(str(k)):
                 res["errors"].append(f"PNG text chunk signature {k!r}: {v!r}")
 
-    # AI provenance and edit history inside XMP: Meta reads DigitalSourceType,
-    # and a history block contradicts a camera original.
-    xmp_alignment = []
-    if is_jpeg:
-        xmp_alignment = [s.payload for s in J.parse(raw) if s.marker == J.APP1 and J.is_xmp(s.payload)]
-    elif is_png:
-        xmp_alignment = [c.data for c in P.parse(raw)
-                         if c.ctype == b"iTXt" and c.data.startswith(b"XML:com.adobe.xmp")]
-    for payload in xmp_alignment:
-        if AI_SOURCE.encode() in payload and not ai_flagged:
-            res["errors"].append("XMP DigitalSourceType marks the file as AI-generated")
+    for payload in xmp_payloads:
         if b"xmpMM:History" in payload or b"stEvt:softwareAgent" in payload:
             res["errors"].append("XMP contains an edit history (editor trace)")
 
-    # Facebook stamps "FBMD..." into IPTC SpecialInstructions of downloaded files,
-    # which links the image back to a Meta upload.
     if re.search(rb"FBMD[0-9a-fA-F]{8,}", raw):
         res["errors"].append("Facebook download marker present (FBMD)")
 
+    # ---- EXIF ------------------------------------------------------------
     if exif_seg is None:
-        res["warnings"].append("no EXIF block found (fine for clean mode)")
-        res["ok"] = not res["errors"] and not require_exif
+        if require_exif:
+            res["errors"].append("no EXIF block found")
+        else:
+            res["warnings"].append("no EXIF block found (fine for clean mode)")
+        res["ok"] = not res["errors"]
         return res
 
-    blob = E.ExifBlob.from_app1(exif_seg.payload)
-    order = E.describe_order(blob)
+    try:
+        blob = E.ExifBlob.from_app1(exif_seg.payload)
+        order = E.describe_order(blob)
+    except Exception as exc:
+        res["errors"].append(f"EXIF is unreadable: {exc}")
+        res["ok"] = False
+        return res
+
     res["info"].update(make=blob.read_ascii(0x010F), model=blob.read_ascii(0x0110),
                        software=blob.read_ascii(0x0131), order=order)
 
     if donor:
-        for fld, tag in (("make", 0x010F), ("model", 0x0110)):
-            want, got = donor.get(fld), blob.read_ascii(tag)
-            if want and got != want:
+        for fld, tag in (("make", 0x010F), ("model", 0x0110), ("software", 0x0131)):
+            want = donor.get(fld)
+            got = blob.read_ascii(tag)
+            if want in (None, ""):
+                continue
+            if got in (None, "") and want in ("Unknown",):
+                continue
+            if got != want:
                 res["errors"].append(f"{fld} mismatch: {got!r} != donor {want!r}")
         d_order = _donor_order(donor)
         if d_order:
@@ -136,12 +217,16 @@ def check(path: Path, donor: Optional[dict] = None,
                 res["errors"].append("IFD0 tag order differs from donor")
             if d_order.get("ExifIFD") != order.get("ExifIFD"):
                 res["errors"].append("ExifIFD tag order differs from donor")
-        has_mn = bool(donor.get("has_makernote"))
-        got_mn = any(e.tag == 0x927C for e in blob._read_ifd(blob._exififd_offset())
-                     ) if blob._exififd_offset() is not None else False
-        if has_mn and not got_mn:
-            res["errors"].append("donor has MakerNote but output does not")
 
+        ptr = blob._exififd_offset()
+        got_mn = bool(ptr is not None and any(e.tag == 0x927C for e in blob._read_ifd(ptr)))
+        if bool(donor.get("has_makernote")) != got_mn:
+            res["errors"].append(
+                "MakerNote presence differs from donor "
+                f"(donor={'yes' if donor.get('has_makernote') else 'no'}, "
+                f"file={'yes' if got_mn else 'no'})")
+
+    # ---- dimensions -------------------------------------------------------
     try:
         from PIL import Image
         with Image.open(path) as im:
@@ -156,77 +241,67 @@ def check(path: Path, donor: Optional[dict] = None,
         if ew and eh and (ew, eh) != real:
             res["errors"].append(f"EXIF dimensions {ew}x{eh} != actual {real[0]}x{real[1]}")
 
-    for tag, label in ((0x9003, "DateTimeOriginal"), (0x0132, "ModifyDate")):
-        v = blob.read_ascii(tag)
-        if v:
-            try:
-                if dt.datetime.strptime(v, "%Y:%m:%d %H:%M:%S") > dt.datetime.now() + dt.timedelta(days=1):
-                    res["warnings"].append(f"{label} is in the future: {v}")
-            except ValueError:
-                res["warnings"].append(f"{label} unparseable: {v!r}")
+    # ---- dates ------------------------------------------------------------
+    exif_capture = _parse_dt(_first(t, "DateTimeOriginal")) or \
+        _parse_dt(blob.read_ascii(0x9003))
+    exif_modify = _parse_dt(_first(t, "ModifyDate")) or _parse_dt(blob.read_ascii(0x0132))
+    exif_create = _parse_dt(_first(t, "CreateDate")) or _parse_dt(blob.read_ascii(0x9004))
+    xmp_capture = _parse_dt(_first(t, "DateCreated")) or _parse_dt(_first(t, "CreateDate"))
+    xmp_modify = _parse_dt(_first(t, "ModifyDate"))
 
-    def _norm(v):
-        if not v:
-            return None
-        try:
-            return dt.datetime.fromisoformat(str(v).strip().replace(" ", "T")).replace(tzinfo=None)
-        except ValueError:
-            try:
-                return dt.datetime.strptime(str(v), "%Y:%m:%d %H:%M:%S")
-            except ValueError:
-                return None
+    now = dt.datetime.now()
+    for label, value in (("DateTimeOriginal", exif_capture), ("CreateDate", exif_create),
+                         ("ModifyDate", exif_modify), ("XMP DateCreated", xmp_capture),
+                         ("XMP ModifyDate", xmp_modify)):
+        if value and value > now + dt.timedelta(days=1):
+            res["errors"].append(f"{label} is in the future: {value}")
 
-    exif_dt = _norm(tags.get("EXIF:DateTimeOriginal"))
-    xmp_dt = _norm(tags.get("XMP-photoshop:DateCreated")) or _norm(tags.get("XMP-xmp:CreateDate"))
-    if exif_dt and xmp_dt and exif_dt != xmp_dt:
-        res["errors"].append(f"EXIF DateTimeOriginal {exif_dt} != XMP date {xmp_dt}")
+    if exif_capture and xmp_capture and exif_capture != xmp_capture:
+        res["errors"].append(f"EXIF date {exif_capture} != XMP date {xmp_capture}")
 
-    rw, rh = (tags.get("XMP-mwg-rs:RegionAppliedToDimensionsW"),
-              tags.get("XMP-mwg-rs:RegionAppliedToDimensionsH"))
-    if rw and rh and res["info"].get("real_size"):
-        try:
-            if [int(rw), int(rh)] != res["info"]["real_size"]:
-                res["errors"].append(
-                    f"XMP RegionAppliedToDimensions {rw}x{rh} != real {res['info']['real_size']}")
-        except (TypeError, ValueError):
-            pass
+    # ---- XMP region / pixel dimensions ------------------------------------
+    for payload in xmp_payloads:
+        if real:
+            for tag, value in ((b"stDim:w", real[0]), (b"stDim:h", real[1]),
+                               (b"tiff:ImageWidth", real[0]), (b"tiff:ImageLength", real[1])):
+                m = re.search(rb"<" + tag + rb">(\d+)</" + tag + rb">", payload)
+                if not m:
+                    m = re.search(tag + rb'="(\d+)"', payload)
+                if m and int(m.group(1)) != value:
+                    res["errors"].append(
+                        f"XMP {tag.decode()} {int(m.group(1))} != actual {value}")
+        if b"xmpMM:History" in payload or b"stEvt:softwareAgent" in payload:
+            pass  # already reported above
 
+    # ---- thumbnail ---------------------------------------------------------
     if blob.has_thumbnail():
         thumb = None
         try:
-            from . import thumbnail as TH
             thumb = TH.extract(blob)
         except Exception:
             thumb = None
         if not thumb:
             res["warnings"].append("IFD1 present but thumbnail could not be read")
-        else:
+        elif real:
             try:
-                import io
                 from PIL import Image
-
-                def _grid(im, n=6):
-                    gm = im.convert("RGB").resize((n, n))
-                    return [gm.getpixel((x, y)) for y in range(n) for x in range(n)]
-
                 with Image.open(io.BytesIO(thumb)) as tim:
                     tsize = tim.size
-                    tgrid = _grid(tim)
+                    tgrid = _thumb_grid(tim)
                 with Image.open(path) as mim:
-                    msize = mim.size
-                    mgrid = _grid(mim)
+                    mgrid = _thumb_grid(mim)
                 res["info"]["thumbnail_size"] = list(tsize)
-                if tsize[1] and msize[1] and abs((tsize[0] / tsize[1]) - (msize[0] / msize[1])) > 0.06:
+                if tsize[1] and abs((tsize[0] / tsize[1]) - (real[0] / real[1])) > 0.06:
                     res["errors"].append(
-                        f"thumbnail aspect {tsize} does not match main image {msize}")
+                        f"thumbnail aspect {tsize} does not match main image {real}")
                 dist = sum(sum(abs(a - b) for a, b in zip(tc, mc)) / 3
                            for tc, mc in zip(tgrid, mgrid)) / len(tgrid)
-                if dist > 45:
+                if dist > THUMB_GRID_LIMIT:
                     res["errors"].append(
                         f"thumbnail scene does not match main image "
                         f"(grid RGB distance {dist:.0f})")
             except Exception as exc:
                 res["warnings"].append(f"thumbnail present but undecodable: {exc}")
 
-    res["ok"] = not res["errors"] and (not require_exif or res["info"].get("make") is not None)
+    res["ok"] = not res["errors"]
     return res

@@ -97,25 +97,21 @@ def fig_tagorder():
     cols = [
         ("Донор (камера)", ["010f Make", "0110 Model", "0112 Orientation",
                             "0131 Software", "0132 ModifyDate", "8769 ExifIFD",
-                            "8825 GPS"], GREEN),
-        ("exiftool\n-tagsFromFile", ["010f Make", "0110 Model", "0112 Orientation",
-                                     "011a XRes", "0131 Software", "0132 ModifyDate",
-                                     "XMPToolkit"], RED),
-        ("наш сплайс", ["010f Make", "0110 Model", "0112 Orientation",
-                        "0131 Software", "0132 ModifyDate", "8769 ExifIFD",
-                        "8825 GPS"], GREEN),
+                            "8825 GPS"], GREEN, ACCENT),
+        ("exiftool -tagsFromFile", ["010f Make", "0110 Model", "0112 Orientation",
+                                    "011a XRes", "0131 Software", "0132 ModifyDate",
+                                    "XMPToolkit"], RED, BOX),
     ]
-    x = 40
-    for name, tags, col in cols:
-        box(d, x, 100, 350, 60, name, fill=ACCENT if col == GREEN else BOX,
-            outline=col, bold=True, size=20)
-        y = 180
+    x, w = 50, 520
+    for name, tags, col, head_fill in cols:
+        box(d, x, 96, w, 62, name, fill=head_fill, outline=col, bold=True, size=21)
+        y = 176
         for t in tags:
-            box(d, x, y, 350, 34, t, fill=BOX, outline=LINE, size=17, radius=6)
-            y += 40
-        x += 380
-    d.text((40, 512), "exiftool пересобирает IFD и добавляет свои теги; сплайс оставляет порядок донора",
-           font=_f(19), fill=MUTED)
+            box(d, x, y, w, 36, t, fill=BOX, outline=LINE, size=19, radius=8)
+            y += 42
+        x += w + 60
+    d.text((50, 508), "exiftool пересобирает IFD: меняет порядок тегов и добавляет свои служебные",
+           font=_f(20), fill=MUTED)
     return im
 
 

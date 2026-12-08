@@ -54,34 +54,67 @@ CITY_COORDS = [
 # --------------------------------------------------------------------------- #
 # image helpers
 # --------------------------------------------------------------------------- #
-def _open_image(path: Path):
+PNG_NATIVE_MODES = {"RGB", "RGBA", "L", "LA", "I", "I;16", "I;16B", "P"}
+
+
+def _open_image(path: Path, keep_mode: bool = False):
     img = Image.open(path)
     img = ImageOps.exif_transpose(img)          # bake orientation, then forget it
-    if img.mode != "RGB":
+    if keep_mode and img.mode in PNG_NATIVE_MODES:
+        return img
+    if img.mode not in ("RGB", "L"):
+        img = img.convert("RGB")
+    elif img.mode == "L":
         img = img.convert("RGB")
     return img
 
 
 def clean_bytes(img, fmt: str = "JPEG", quality: int = 95,
                 subsampling: int = 2) -> bytes:
+    """Re-encode from pixels and strip whatever the encoder inherited.
+
+    Pillow copies `icc_profile` and `comment` from `im.info` unless told
+    otherwise, so a straight re-save can carry the source ICC/COM through.
+    We clear those keys and then strip the resulting container byte-level.
+    """
+    for key in ("icc_profile", "comment", "exif", "xmp", "photoshop"):
+        img.info.pop(key, None)
+
     buf = io.BytesIO()
     fmt = fmt.upper()
     if fmt == "PNG":
+        mode = img.mode if img.mode in PNG_NATIVE_MODES else "RGB"
         img.save(buf, format="PNG", optimize=True)
+        data = P.strip(buf.getvalue(), keep_icc=False)
     elif fmt == "WEBP":
         img.save(buf, format="WEBP", quality=quality, method=6)
+        data = buf.getvalue()
     else:
         img.save(buf, format="JPEG", quality=quality, subsampling=subsampling,
                  optimize=True, progressive=False)
-    return buf.getvalue()
+        # keep only JFIF; drop COM and every other APPn
+        data = _strip_jpeg_keep_jfif(buf.getvalue())
+    return data
+
+
+def _strip_jpeg_keep_jfif(data: bytes) -> bytes:
+    parts = [data[:2]]
+    for seg in J.parse(data):
+        if seg.marker == 0xDA:
+            parts.append(data[seg.start:])
+        elif seg.marker == J.APP0:
+            parts.append(data[seg.start:seg.start + seg.total_len])
+        elif seg.marker in J.STRUCTURAL:
+            parts.append(data[seg.start:seg.start + seg.total_len])
+    return b"".join(parts)
 
 
 def clean_file(src: Path, dst: Path, fmt: Optional[str] = None,
                quality: int = 95) -> dict:
-    img = _open_image(src)
     out_fmt = (fmt or src.suffix.lstrip(".") or "jpeg").upper()
     if out_fmt == "JPG":
         out_fmt = "JPEG"
+    img = _open_image(src, keep_mode=(out_fmt == "PNG"))
     data = clean_bytes(img, out_fmt, quality)
     dst.parent.mkdir(parents=True, exist_ok=True)
     dst.write_bytes(data)
@@ -169,7 +202,7 @@ def _strip_ai_and_history(body: bytes) -> bytes:
 
 def _patch_xmp(seg: bytes, stamp: Optional[dt.datetime], w: int, h: int,
                rnd: random.Random, serial: Optional[str] = None,
-               scrub: bool = True) -> bytes:
+               scrub: bool = True, gps: str = "keep") -> bytes:
     marker, payload = seg[1], seg[4:]
     if payload[:len(XMP_EXT_NS)] == XMP_EXT_NS:
         return b""                                  # drop stale extended packet
@@ -193,6 +226,18 @@ def _patch_xmp(seg: bytes, stamp: Optional[dt.datetime], w: int, h: int,
 
     body = re.sub(rb'<mwg-rs:AppliedToDimensions.*?</mwg-rs:AppliedToDimensions>',
                   _fix_dims, body, flags=re.S)
+
+    # pixel dimensions duplicated in XMP namespaces
+    for attr, value in ((b'tiff:ImageWidth', w), (b'tiff:ImageLength', h),
+                        (b'exif:PixelXDimension', w), (b'exif:PixelYDimension', h)):
+        body = re.sub(rb'(' + attr + rb'=")\d+(")', rb'\g<1>' + str(value).encode() + rb'\g<2>', body)
+        body = re.sub(rb'(<' + attr + rb'>)\d+(</' + attr + rb'>)',
+                      rb'\g<1>' + str(value).encode() + rb'\g<2>', body)
+
+    if gps == "drop":
+        body = re.sub(rb'\s*exif:GPS[A-Za-z]+="[^"]*"', b"", body)
+        body = re.sub(rb'<exif:GPS[A-Za-z]+>[^<]*</exif:GPS[A-Za-z]+>', b"", body)
+
     body = re.sub(rb'\s*xmpNote:HasExtendedXMP="[^"]*"', b"", body)
     body = _strip_ai_and_history(body)
     if scrub:
@@ -209,6 +254,8 @@ def _patch_xmp(seg: bytes, stamp: Optional[dt.datetime], w: int, h: int,
         return mapping[key]
 
     body = _UUID_B.sub(_uuid, body)
+    body = re.sub(rb'(?<![0-9A-Fa-f])[0-9A-Fa-f]{32}(?![0-9A-Fa-f])',
+                  lambda _m: rnd.randbytes(16).hex().upper().encode(), body)
     # a valid XMP packet needs the xpacket processing instruction wrapper
     if not body.lstrip().startswith(b"<?xpacket"):
         body = (b'<?xpacket begin="\xef\xbb\xbf" '
@@ -245,9 +292,12 @@ def _randomize_gps(blob, rnd: random.Random, capture: Optional[dt.datetime]) -> 
         base = capture or dt.datetime.now()
         blob.set_rationals(0x0007, [(base.hour, 1), (base.minute, 1),
                                     (base.second * 100 + rnd.randint(0, 99), 100)])
-    for tag in (0x0010, 0x0017, 0x0018):
-        if blob.find(tag) is not None:
-            blob.set_rationals(tag, [(rnd.randint(0, 35999), 100)])
+    # 0x0010 / 0x0017 are ASCII refs (T/M); 0x0011 / 0x0018 are rational bearings
+    for ref, val in ((0x0010, 0x0011), (0x0017, 0x0018)):
+        if blob.find(ref) is not None:
+            blob.set_ascii(ref, "T")
+        if blob.find(val) is not None:
+            blob.set_rationals(val, [(rnd.randint(0, 35999), 100)])
 
 
 def _scale_subject_area(blob, native_w: Optional[int], native_h: Optional[int],
@@ -297,7 +347,7 @@ def dress_jpeg(jpeg: bytes, row: dict, pool: Pool, rnd: random.Random, *,
 
     segments = [exif_seg]
     if xmp:
-        patched = _patch_xmp(xmp, stamp, w, h, rnd, serial=shared_serial, scrub=scrub_ids)
+        patched = _patch_xmp(xmp, stamp, w, h, rnd, serial=shared_serial, scrub=scrub_ids, gps=gps)
         if patched:
             segments.append(patched)
     if icc:
@@ -307,6 +357,18 @@ def dress_jpeg(jpeg: bytes, row: dict, pool: Pool, rnd: random.Random, *,
 
     seg = J.find_exif_segment(out)
     blob = E.ExifBlob.from_app1(seg.payload)
+    changes = _patch_blob(blob, row, rnd, w, h, stamp, gps, thumb, thumb_source,
+                          perturb_makernote, perturb_exposure, scrub_ids,
+                          ids, shared_serial)
+
+    new_exif = b"\xff\xe1" + (len(blob.buf) + 2).to_bytes(2, "big") + blob.to_bytes()
+    return _replace_app1(out, new_exif), {"changes": changes, "donor": row.get("id")}
+
+
+def _patch_blob(blob, row, rnd, w, h, stamp, gps, thumb, thumb_source,
+                perturb_makernote, perturb_exposure, scrub_ids,
+                ids, shared_serial) -> list[str]:
+    """Apply every per-image correction to an EXIF blob, in place."""
     changes: list[str] = []
 
     blob.set_uint(0xA002, w)
@@ -315,6 +377,7 @@ def dress_jpeg(jpeg: bytes, row: dict, pool: Pool, rnd: random.Random, *,
     blob.set_uint(0x0101, h)
     blob.set_uint(0x0112, 1)
     _scale_subject_area(blob, row.get("native_w"), row.get("native_h"), w, h)
+    changes.append(f"size={w}x{h}")
 
     if stamp is not None:
         s = stamp.strftime("%Y:%m:%d %H:%M:%S")
@@ -342,7 +405,16 @@ def dress_jpeg(jpeg: bytes, row: dict, pool: Pool, rnd: random.Random, *,
 
     if scrub_ids:
         changes += SAN.apply(blob, rnd, ids, shared_serial)
+
+    # ImageUniqueID is ASCII of any length; randomize digits/letters in place
+    uid = blob.read_ascii(0xA420)
+    if uid:
+        repl = SAN.make_serial_like(uid, rnd)
+        if blob.set_ascii(0xA420, repl):
+            changes.append("ImageUniqueID")
+
     blob.randomize_uuids(rnd)
+
     if thumb == "keep":
         changes.append("thumb=donor")
     elif thumb == "regen" and thumb_source is not None and blob.has_thumbnail():
@@ -354,9 +426,7 @@ def dress_jpeg(jpeg: bytes, row: dict, pool: Pool, rnd: random.Random, *,
     else:
         if blob.truncate_after_dropping_thumbnail():
             changes.append("thumb=dropped")
-
-    new_exif = b"\xff\xe1" + (len(blob.buf) + 2).to_bytes(2, "big") + blob.to_bytes()
-    return _replace_app1(out, new_exif), {"changes": changes, "donor": row.get("id")}
+    return changes
 
 
 def run_file(src: Path, dst: Path, pool: Pool, *, device: Optional[str] = None,
@@ -375,8 +445,24 @@ def run_file(src: Path, dst: Path, pool: Pool, *, device: Optional[str] = None,
         exif_seg = pool.load_blob(row, "exif_path") or b""
         payload = exif_seg[4:] if exif_seg[:2] == b"\xff\xe1" else b""
         tiff = payload[6:] if payload[:6] == b"Exif\x00\x00" else payload
-        data = P.inject(data, exif_block=tiff)
-        meta = {"changes": ["png:eXIf injected"]}
+        stamp = _rand_dt(rnd) if shift_dates else None
+        shared_serial = None
+        ids: dict = {}
+        if scrub_ids:
+            try:
+                old = SAN.primary_serial(E.ExifBlob.from_app1(exif_seg[4:]))
+                if old:
+                    shared_serial = SAN.make_serial_like(old, rnd)
+            except Exception:
+                shared_serial = None
+            ids = ID.discover(exif_seg, pool.load_blob(row, "xmp_path"),
+                              pool.load_blob(row, "icc_path"))
+        blob = E.ExifBlob.from_app1(tiff)
+        changes = _patch_blob(blob, row, rnd, img.width, img.height, stamp, gps,
+                              "drop", None, perturb_makernote, perturb_exposure,
+                              scrub_ids, ids, shared_serial)
+        data = P.inject(data, exif_block=blob.to_bytes())
+        meta = {"changes": ["png:eXIf injected"] + changes}
     else:
         data = clean_bytes(img, "JPEG", quality, subsampling=2)
         data, meta = dress_jpeg(data, row, pool, rnd, thumb=thumb, thumb_source=img,
@@ -400,13 +486,16 @@ def run_file(src: Path, dst: Path, pool: Pool, *, device: Optional[str] = None,
 
 def batch(src_dir: Path, dst_dir: Path, pool: Pool, **kw) -> dict:
     results = []
-    for p in sorted(Path(src_dir).iterdir()):
+    base_seed = kw.pop("seed", None)
+    for index, p in enumerate(sorted(Path(src_dir).iterdir())):
         if p.suffix.lower() not in IMAGE_EXT:
             continue
         fmt = kw.get("fmt")
         ext = ".png" if (fmt or "").upper() == "PNG" else ".jpg"
         target = Path(dst_dir) / (p.stem + ext)
-        r = run_file(p, target, pool, **kw)
+        # a shared seed must not produce identical dates/IDs across files
+        per_file = None if base_seed is None else base_seed + index
+        r = run_file(p, target, pool, seed=per_file, **kw)
         results.append(r)
     return {"processed": len(results), "results": results}
 

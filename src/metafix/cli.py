@@ -98,7 +98,8 @@ def build_parser() -> argparse.ArgumentParser:
     v.add_argument("--require-exif", action="store_true")
     v.add_argument("--json", action="store_true")
 
-    sub.add_parser("doctor", help="environment and pool report")
+    doc = sub.add_parser("doctor", help="environment and pool report")
+    doc.add_argument("--pool", default=None)
     return ap
 
 
@@ -210,8 +211,11 @@ def cmd_verify(a) -> int:
     donor = None
     if a.donor:
         hit = [d for d in pool.list() if d["id"] == a.donor]
-        if hit:
-            donor = hit[0]
+        if not hit:
+            print(f"unknown donor id: {a.donor}", file=sys.stderr)
+            pool.close()
+            return 2
+        donor = hit[0]
     reports = []
     for img in a.images:
         r = ver.check(Path(img), donor, require_exif=a.require_exif)
@@ -230,6 +234,8 @@ def cmd_verify(a) -> int:
                 print(f"   segments: {', '.join(i['segments'])}")
             for e in r["errors"]:
                 print(f"   ! ERROR  {e}")
+            if not r["errors"] and not r["ok"]:
+                print("   ! ERROR  required EXIF is missing")
             for w in r["warnings"]:
                 print(f"   ~ warn   {w}")
     pool.close()

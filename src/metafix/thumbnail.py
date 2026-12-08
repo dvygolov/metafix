@@ -124,7 +124,9 @@ def regenerate(blob, image, rnd, quality: int = 85) -> bool:
         buf, format="JPEG", quality=quality, subsampling=2, optimize=True)
     new_jpeg = buf.getvalue()
 
-    is_tail = (thumb_off + thumb_len) >= (len(blob.buf) - ts - 2)
+    # Safe to cut at the thumbnail only when nothing referenced lives after it.
+    referenced = _referenced_end(blob)
+    is_tail = thumb_off >= referenced or (thumb_off + thumb_len) >= (len(blob.buf) - ts - 2)
     if is_tail:
         del blob.buf[abs_off:]
         new_off = thumb_off

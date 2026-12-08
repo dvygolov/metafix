@@ -90,14 +90,14 @@ class Pool:
             did = f"{donor.id}-{n}"
 
         self.blobs.mkdir(parents=True, exist_ok=True)
-        exif_path = self.blobs / f"{did}.exif"
+        exif_path = (self.blobs / f"{did}.exif").resolve()
         exif_path.write_bytes(donor.exif_seg)
         xmp_path = icc_path = None
         if donor.xmp_seg:
-            xmp_path = self.blobs / f"{did}.xmp"
+            xmp_path = (self.blobs / f"{did}.xmp").resolve()
             xmp_path.write_bytes(donor.xmp_seg)
         if donor.icc_seg:
-            icc_path = self.blobs / f"{did}.icc"
+            icc_path = (self.blobs / f"{did}.icc").resolve()
             icc_path.write_bytes(donor.icc_seg)
 
         self.conn.execute(

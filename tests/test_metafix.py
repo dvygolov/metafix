@@ -435,3 +435,147 @@ class TestVerify(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+@needs_exiftool
+class TestCleanStripsContainers(unittest.TestCase):
+    """Regression: re-encoding must not inherit ICC/COM from the source."""
+
+    def test_png_icc_removed(self):
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            icc = b"\x00" * 128
+            src = td / "in.png"
+            Image.new("RGB", (64, 64), (120, 90, 60)).save(src, icc_profile=icc)
+            out = td / "out.png"
+            clean_file(src, out)
+            chunks = [c.ctype for c in P.parse(out.read_bytes())]
+            self.assertNotIn(b"iCCP", chunks)
+
+    def test_jpeg_comment_removed(self):
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            src = td / "in.jpg"
+            Image.new("RGB", (64, 64), (10, 20, 30)).save(src, quality=90)
+            subprocess.run(["exiftool", "-overwrite_original",
+                            "-Comment=ExifTool 12.76 Photoshop 3.0 FBMD01000a", str(src)],
+                           check=True, capture_output=True)
+            out = td / "out.jpg"
+            clean_file(src, out)
+            raw = out.read_bytes()
+            for needle in (b"ExifTool", b"Photoshop 3.0", b"FBMD"):
+                self.assertNotIn(needle, raw)
+
+    def test_png_alpha_preserved(self):
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            src = td / "a.png"
+            Image.new("RGBA", (32, 32), (255, 0, 0, 128)).save(src)
+            out = td / "ao.png"
+            clean_file(src, out)
+            with Image.open(out) as im:
+                self.assertIn(im.mode, ("RGBA", "LA"))
+
+
+@needs_exiftool
+class TestRunRegression(unittest.TestCase):
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory()
+        self.tmp = Path(self.td.name)
+        self.pool = Pool(str(self.tmp / "pool.sqlite"))
+        from metafix.ingest import from_any
+        donor = make_donor_jpeg(self.tmp / "donor.jpg")
+        self.donor = from_any(donor.read_bytes())
+        self.pool.add(self.donor)
+        self.target = make_target(self.tmp / "t.jpg", (800, 600))
+
+    def tearDown(self):
+        self.pool.close()
+        self.td.cleanup()
+
+    def test_png_output_has_patched_exif(self):
+        out = self.tmp / "out.png"
+        run_file(self.target, out, self.pool, device="Apple/iPhone 15 Pro",
+                 fmt="PNG", gps="drop", seed=3)
+        r = check(out, self.pool.pick(device="Apple/iPhone 15 Pro"), require_exif=True)
+        self.assertTrue(r["ok"], r["errors"])
+
+    def test_batch_seed_produces_unique_metadata(self):
+        from metafix.dressing import batch
+        src = self.tmp / "src"
+        src.mkdir()
+        for n in range(3):
+            Image.new("RGB", (400, 300), (n * 40, 90, 160)).save(src / f"{n}.jpg", quality=90)
+        out = self.tmp / "out"
+        batch(src, out, self.pool, seed=42, donor_id=self.donor.id, gps="drop")
+        dates, blocks = set(), set()
+        for f in sorted(out.glob("*.jpg")):
+            seg = J.find_exif_segment(f.read_bytes())
+            blocks.add(seg.payload)
+            blob = E.ExifBlob.from_app1(seg.payload)
+            dates.add(blob.read_ascii(0x9003))
+        self.assertEqual(len(dates), 3, dates)
+        self.assertEqual(len(blocks), 3, "EXIF blocks must differ between files")
+
+
+@needs_exiftool
+class TestVerifyRegression(unittest.TestCase):
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory()
+        self.tmp = Path(self.td.name)
+        self.pool = Pool(str(self.tmp / "pool.sqlite"))
+        from metafix.ingest import from_any
+        donor = make_donor_with_history(self.tmp / "d.jpg")
+        self.donor_id = self.pool.add(from_any(*[donor[0].read_bytes()]))[1]
+        self.target = make_target(self.tmp / "t.jpg", (600, 400))
+        self.good = self.tmp / "good.jpg"
+        run_file(self.target, self.good, self.pool, donor_id=self.donor_id,
+                 gps="random", seed=11)
+
+    def tearDown(self):
+        self.pool.close()
+        self.td.cleanup()
+
+    def _rebuild(self, mutate_blob, name):
+        raw = self.good.read_bytes()
+        blob = E.ExifBlob.from_app1(J.find_exif_segment(raw).payload)
+        mutate_blob(blob)
+        seg = b"\xff\xe1" + (len(blob.buf) + 2).to_bytes(2, "big") + blob.to_bytes()
+        parts = [raw[:2]]
+        for s in J.parse(raw):
+            if s.marker == J.APP1 and J.is_exif(s.payload):
+                parts.append(seg)
+                continue
+            parts.append(raw[s.start:] if s.tail else raw[s.start:s.start + s.total_len])
+        out = self.tmp / name
+        out.write_bytes(b"".join(parts))
+        return out
+
+    def test_detects_future_dates(self):
+        def mutate(b):
+            for tag in (0x9003, 0x9004, 0x0132):
+                b.set_ascii(tag, "2030:01:02 03:04:05")
+        r = check(self._rebuild(mutate, "f.jpg"))
+        self.assertFalse(r["ok"])
+        self.assertTrue(any("future" in e for e in r["errors"]), r["errors"])
+
+    def test_detects_software_mismatch(self):
+        def mutate(b):
+            b.set_ascii(0x0131, "99.9.9")
+        row = self.pool.pick(donor_id=self.donor_id)
+        r = check(self._rebuild(mutate, "s.jpg"), row)
+        self.assertFalse(r["ok"])
+        self.assertTrue(any("software mismatch" in e for e in r["errors"]), r["errors"])
+
+    def test_broken_jpeg_fails_without_crash(self):
+        bad = self.tmp / "broken.jpg"
+        bad.write_bytes(b"\xff\xd8\xff\xe1\x00\x20Exif\x00\x00MM\x00*")
+        r = check(bad)
+        self.assertFalse(r["ok"])
+        self.assertTrue(r["errors"])
+
+    def test_unsupported_type_fails(self):
+        bad = self.tmp / "x.webp"
+        bad.write_bytes(b"RIFF....WEBP")
+        r = check(bad)
+        self.assertFalse(r["ok"])

@@ -90,10 +90,16 @@ class ExifBlob:
     def _read_ifd(self, off: int) -> List[Entry]:
         ts = self.tiff_start
         base = ts + off
+        if base < 0 or base + 2 > len(self.buf):
+            return []
         n = struct.unpack(self.endian + "H", bytes(self.buf[base:base + 2]))[0]
+        if n > 4096:                       # bogus count, refuse to read garbage
+            return []
         out = []
         for k in range(n):
             pos = base + 2 + k * 12
+            if pos + 12 > len(self.buf):
+                break
             tag, typ, count = struct.unpack(self.endian + "HHI", bytes(self.buf[pos:pos + 8]))
             out.append(Entry(tag, typ, count, bytes(self.buf[pos + 8:pos + 12]), pos))
         return out

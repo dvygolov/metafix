@@ -47,9 +47,11 @@ class Segment:
 
 
 def is_c2pa(payload: bytes) -> bool:
-    """JUMBF/C2PA manifests start with a JUMBF superbox whose label is 'c2pa'."""
-    head = payload[:96]
-    return b"c2pa" in head and (b"jumd" in head or b"jumd" in payload[:200])
+    """JUMBF/C2PA manifest: a JUMBF superbox carrying the 'c2pa' label.
+
+    The label is not always near the start of the segment, so scan the payload.
+    """
+    return b"c2pa" in payload and b"jumd" in payload
 
 
 def is_exif(payload: bytes) -> bool:
@@ -107,6 +109,9 @@ def parse(data: bytes) -> List[Segment]:
         if i + 4 > n:
             break
         seg_len = struct.unpack(">H", data[i + 2:i + 4])[0]
+        if seg_len < 2 or i + 2 + seg_len > n:
+            # truncated or bogus length: keep what we have instead of crashing
+            break
         payload = data[i + 4:i + 2 + seg_len]
         out.append(Segment(marker, i, 2 + seg_len, payload))
         i += 2 + seg_len

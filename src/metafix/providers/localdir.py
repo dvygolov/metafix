@@ -30,7 +30,9 @@ def iter_candidate_files(root: Path, recursive: bool = True) -> Iterable[Path]:
     for p in sorted(walker):
         if not p.is_file():
             continue
-        if p.suffix.lower() in PHOTO_EXT or p.suffix.lower() == ".exif":
+        suffix = p.suffix.lower()
+        # `.xmp` is a sidecar for a sibling `.exif`, not a donor on its own
+        if suffix in PHOTO_EXT or suffix == ".exif":
             yield p
 
 

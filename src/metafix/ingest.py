@@ -76,13 +76,14 @@ def _slug(text: str) -> str:
 
 def _struct_fp(blob: E.ExifBlob) -> str:
     order = E.describe_order(blob)
+    brand = f"{blob.read_ascii(0x010F) or ''}|{blob.read_ascii(0x0110) or ''}"
     key = "|".join(order.get("IFD0", [])) + "#" + "|".join(order.get("ExifIFD", []))
     mn = ""
     reg = blob.value_region(0x927C)
     if reg:
         p, _ = reg
         mn = bytes(blob.buf[p:p + 10]).hex()
-    return hashlib.sha1((key + "!" + mn).encode()).hexdigest()[:16]
+    return hashlib.sha1((brand + "!" + key + "!" + mn).encode()).hexdigest()[:16]
 
 
 def from_segments(exif_seg: bytes, xmp_seg: Optional[bytes] = None,
