@@ -59,6 +59,24 @@ def _first(tags: dict, *names: str) -> Optional[str]:
     return None
 
 
+def _xmp_first(tags: dict, *names: str) -> Optional[str]:
+    """Read a tag from the XMP namespace only.
+
+    `_first` matches by bare tag name, so an EXIF `CreateDate` shadows the XMP
+    one and XMP dates never get checked.
+    """
+    for name in names:
+        for key, value in tags.items():
+            if not key.startswith("XMP-") or value in (None, ""):
+                continue
+            if key.split(":")[-1] != name:
+                continue
+            if isinstance(value, list):
+                value = next((v for v in value if v not in (None, "")), None)
+            return None if value is None else str(value)
+    return None
+
+
 def _parse_dt(value: Optional[str]) -> Optional[dt.datetime]:
     if not value:
         return None
@@ -121,6 +139,8 @@ def check(path: Path, donor: Optional[dict] = None,
                 res["errors"].append("malformed JPEG: no scan data (truncated or bogus segment length)")
             if any(s.marker == J.APP11 and J.is_c2pa(s.payload) for s in segs):
                 res["errors"].append("C2PA/JUMBF manifest present")
+            if raw.rstrip(b"\x00")[-2:] != b"\xff\xd9":
+                res["errors"].append("JPEG truncated: missing EOI marker")
             xmp_payloads = [s.payload for s in segs if s.marker == J.APP1 and J.is_xmp(s.payload)]
             res["info"]["segments"] = [f"APP{s.marker - 0xE0}:{J.classify(s.payload)}"
                                        for s in segs if s.is_app and s.marker != J.SOS]
@@ -161,13 +181,15 @@ def check(path: Path, donor: Optional[dict] = None,
         res["errors"].append("DigitalSourceType marks the file as AI-generated")
 
     for key, value in t.items():
-        if not isinstance(value, str):
-            continue
         name = key.split(":")[-1]
-        if name in ("Software", "CreatorTool", "UserComment", "Comment",
-                    "ImageDescription", "Creator", "History"):
-            if BAD_SOFTWARE.search(value):
-                res["errors"].append(f"editor/generator signature in {key}: {value!r}")
+        if name not in ("Software", "CreatorTool", "UserComment", "Comment",
+                        "ImageDescription", "Creator", "History"):
+            continue
+        for item in (value if isinstance(value, list) else [value]):
+            if not isinstance(item, str):
+                continue
+            if BAD_SOFTWARE.search(item):
+                res["errors"].append(f"editor/generator signature in {key}: {item!r}")
 
     if is_png:
         for k, v in P.text_values(raw).items():
@@ -192,6 +214,8 @@ def check(path: Path, donor: Optional[dict] = None,
 
     try:
         blob = E.ExifBlob.from_app1(exif_seg.payload)
+        if not blob.ifds.get("IFD0"):
+            raise ValueError("Bad IFD0 directory (entry count unreadable)")
         order = E.describe_order(blob)
     except Exception as exc:
         res["errors"].append(f"EXIF is unreadable: {exc}")
@@ -246,8 +270,8 @@ def check(path: Path, donor: Optional[dict] = None,
         _parse_dt(blob.read_ascii(0x9003))
     exif_modify = _parse_dt(_first(t, "ModifyDate")) or _parse_dt(blob.read_ascii(0x0132))
     exif_create = _parse_dt(_first(t, "CreateDate")) or _parse_dt(blob.read_ascii(0x9004))
-    xmp_capture = _parse_dt(_first(t, "DateCreated")) or _parse_dt(_first(t, "CreateDate"))
-    xmp_modify = _parse_dt(_first(t, "ModifyDate"))
+    xmp_capture = _parse_dt(_xmp_first(t, "CreateDate", "DateCreated"))
+    xmp_modify = _parse_dt(_xmp_first(t, "ModifyDate"))
 
     now = dt.datetime.now()
     for label, value in (("DateTimeOriginal", exif_capture), ("CreateDate", exif_create),

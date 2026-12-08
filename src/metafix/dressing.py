@@ -109,11 +109,44 @@ def _strip_jpeg_keep_jfif(data: bytes) -> bytes:
     return b"".join(parts)
 
 
+def _png_passthrough(src: Path) -> Optional[tuple[bytes, int, int]]:
+    """Strip PNG metadata without touching pixels.
+
+    Pillow decodes 16-bit RGB PNG to 8 bits per channel, so re-encoding
+    silently throws away half the colour depth. PNG needs no pixel work to
+    lose its metadata, so keep IDAT byte-for-byte.
+    """
+    if src.suffix.lower() != ".png":
+        return None
+    raw = src.read_bytes()
+    if raw[:8] != b"\x89PNG\r\n\x1a\n":
+        return None
+    try:
+        ihdr = next(c for c in P.parse(raw) if c.ctype == b"IHDR")
+        width = int.from_bytes(ihdr.data[0:4], "big")
+        height = int.from_bytes(ihdr.data[4:8], "big")
+        with Image.open(src) as im:
+            if (im.getexif().get(274) or 1) != 1:   # orientation must be baked
+                return None
+    except Exception:
+        return None
+    return P.strip(raw), width, height
+
+
 def clean_file(src: Path, dst: Path, fmt: Optional[str] = None,
                quality: int = 95) -> dict:
     out_fmt = (fmt or src.suffix.lstrip(".") or "jpeg").upper()
     if out_fmt == "JPG":
         out_fmt = "JPEG"
+    if out_fmt == "PNG":
+        passthrough = _png_passthrough(src)
+        if passthrough is not None:
+            data, width, height = passthrough
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(data)
+            return {"output": str(dst), "mode": "clean", "format": "PNG",
+                    "size": [width, height], "bytes": len(data),
+                    "pixels": "unchanged"}
     img = _open_image(src, keep_mode=(out_fmt == "PNG"))
     data = clean_bytes(img, out_fmt, quality)
     dst.parent.mkdir(parents=True, exist_ok=True)
@@ -237,8 +270,12 @@ def _patch_xmp(seg: bytes, stamp: Optional[dt.datetime], w: int, h: int,
     if gps == "drop":
         body = re.sub(rb'\s*exif:GPS[A-Za-z]+="[^"]*"', b"", body)
         body = re.sub(rb'<exif:GPS[A-Za-z]+>[^<]*</exif:GPS[A-Za-z]+>', b"", body)
+    elif gps == "random":
+        body = _randomize_xmp_gps(body, rnd)
 
     body = re.sub(rb'\s*xmpNote:HasExtendedXMP="[^"]*"', b"", body)
+    # the packet itself carries the writer's name, ExifTool leaves its own
+    body = re.sub(rb'x:xmptk=(["\'])[^"\']*\1', b'x:xmptk="XMP Core 6.0.0"', body)
     body = _strip_ai_and_history(body)
     if scrub:
         body = _scrub_xmp_ids(body, rnd, serial)
@@ -298,6 +335,29 @@ def _randomize_gps(blob, rnd: random.Random, capture: Optional[dt.datetime]) -> 
             blob.set_ascii(ref, "T")
         if blob.find(val) is not None:
             blob.set_rationals(val, [(rnd.randint(0, 35999), 100)])
+
+
+def _xmp_coord(rnd: random.Random, positive: str, negative: str) -> str:
+    """Real XMP writers store coordinates as `deg,minutes.decimal` + hemisphere."""
+    kind = rnd.choice(positive + negative)
+    deg = rnd.randint(0, 89 if kind in positive else 179)
+    minutes = rnd.uniform(0, 59.9999)
+    return f"{deg},{minutes:.4f}{kind}"
+
+
+def _randomize_xmp_gps(body: bytes, rnd: random.Random) -> bytes:
+    """Randomise GPS the same way `_randomize_gps` does for EXIF.
+
+    Without this the XMP copy keeps the donor's coordinates while EXIF shows
+    different ones, and `verify` rightly calls that a contradiction.
+    """
+    for tag, pos, neg in ((b"GPSLatitude", "N", "S"), (b"GPSLongitude", "E", "W")):
+        value = _xmp_coord(rnd, pos, neg).encode()
+        body = re.sub(rb"(" + tag + rb'=")[^"]*(")',
+                      rb"\g<1>" + value + rb"\g<2>", body)
+        body = re.sub(rb"(<exif:" + tag + rb">)[^<]*(</exif:" + tag + rb">)",
+                      rb"\g<1>" + value + rb"\g<2>", body)
+    return body
 
 
 def _scale_subject_area(blob, native_w: Optional[int], native_h: Optional[int],
@@ -384,8 +444,8 @@ def _patch_blob(blob, row, rnd, w, h, stamp, gps, thumb, thumb_source,
         for tag in (0x0132, 0x9003, 0x9004):
             blob.set_ascii(tag, s)
         sub = f"{rnd.randint(0, 999):03d}"
-        blob.set_ascii(0x9291, sub)
-        blob.set_ascii(0x9292, sub)
+        for tag in (0x9290, 0x9291, 0x9292):
+            blob.set_ascii(tag, sub)
         changes.append(f"dates={s}.{sub}")
 
     if gps == "drop":
@@ -410,6 +470,8 @@ def _patch_blob(blob, row, rnd, w, h, stamp, gps, thumb, thumb_source,
     uid = blob.read_ascii(0xA420)
     if uid:
         repl = SAN.make_serial_like(uid, rnd)
+        if not repl or len(repl) != len(uid):
+            repl = "".join(rnd.choice("0123456789ABCDEF") for _ in uid)
         if blob.set_ascii(0xA420, repl):
             changes.append("ImageUniqueID")
 
@@ -437,11 +499,17 @@ def run_file(src: Path, dst: Path, pool: Pool, *, device: Optional[str] = None,
              scrub_ids: bool = True, mark_used: bool = True) -> dict:
     rnd = random.Random(seed)
     row = pool.pick(device=device, donor_id=donor_id, rnd=rnd)
-    img = _open_image(src)
     out_fmt = (fmt or "JPEG").upper()
 
     if out_fmt == "PNG":
-        data = clean_bytes(img, "PNG")
+        passthrough = _png_passthrough(src)
+        if passthrough is not None:
+            data, width, height = passthrough
+            img = None
+        else:
+            img = _open_image(src)
+            data = clean_bytes(img, "PNG")
+            width, height = img.width, img.height
         exif_seg = pool.load_blob(row, "exif_path") or b""
         payload = exif_seg[4:] if exif_seg[:2] == b"\xff\xe1" else b""
         tiff = payload[6:] if payload[:6] == b"Exif\x00\x00" else payload
@@ -458,12 +526,14 @@ def run_file(src: Path, dst: Path, pool: Pool, *, device: Optional[str] = None,
             ids = ID.discover(exif_seg, pool.load_blob(row, "xmp_path"),
                               pool.load_blob(row, "icc_path"))
         blob = E.ExifBlob.from_app1(tiff)
-        changes = _patch_blob(blob, row, rnd, img.width, img.height, stamp, gps,
+        changes = _patch_blob(blob, row, rnd, width, height, stamp, gps,
                               "drop", None, perturb_makernote, perturb_exposure,
                               scrub_ids, ids, shared_serial)
         data = P.inject(data, exif_block=blob.to_bytes())
         meta = {"changes": ["png:eXIf injected"] + changes}
     else:
+        img = _open_image(src)
+        width, height = img.width, img.height
         data = clean_bytes(img, "JPEG", quality, subsampling=2)
         data, meta = dress_jpeg(data, row, pool, rnd, thumb=thumb, thumb_source=img,
                                 shift_dates=shift_dates, gps=gps,
@@ -478,7 +548,7 @@ def run_file(src: Path, dst: Path, pool: Pool, *, device: Optional[str] = None,
         pool.mark_used(row["id"])
 
     return {"output": str(dst), "mode": "run", "format": out_fmt,
-            "size": [img.width, img.height], "bytes": len(data),
+            "size": [width, height], "bytes": len(data),
             "donor": row["id"], "donor_make": row.get("make"),
             "donor_model": row.get("model"), "donor_software": row.get("software"),
             "changes": meta.get("changes", [])}

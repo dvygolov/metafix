@@ -263,18 +263,21 @@ class ExifBlob:
         return True
 
     def set_ascii(self, tag: int, value: str) -> bool:
-        """Same-length ASCII overwrite. Refuses if lengths differ."""
+        """Same-length ASCII overwrite.
+
+        Keeps the original terminator convention: a value that filled its slot
+        without a trailing NUL (some cameras do that for one-byte IDs) must not
+        lose its last character.
+        """
         e = self.find(tag)
         if e is None or e.typ != 2:
             return False
-        raw = value.encode("ascii", "replace")
         old_size = e.count
-        if len(raw) >= old_size:
-            raw = raw[:old_size - 1]
-        raw = raw + b"\x00" * (old_size - len(raw))
-        if len(raw) != old_size:
-            return False
         pos = self._value_pos(e)
+        terminated = bytes(self.buf[pos:pos + old_size]).endswith(b"\x00")
+        limit = old_size - 1 if terminated else old_size
+        raw = value.encode("ascii", "replace")[:limit]
+        raw = raw + b"\x00" * (old_size - len(raw))
         self.buf[pos:pos + old_size] = raw
         return True
 

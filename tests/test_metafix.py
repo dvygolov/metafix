@@ -433,10 +433,6 @@ class TestVerify(unittest.TestCase):
         self.assertTrue(r["ok"], r["errors"])
 
 
-if __name__ == "__main__":
-    unittest.main(verbosity=2)
-
-
 @needs_exiftool
 class TestCleanStripsContainers(unittest.TestCase):
     """Regression: re-encoding must not inherit ICC/COM from the source."""
@@ -579,3 +575,151 @@ class TestVerifyRegression(unittest.TestCase):
         bad.write_bytes(b"RIFF....WEBP")
         r = check(bad)
         self.assertFalse(r["ok"])
+
+
+@needs_exiftool
+class TestSecondAuditFixes(unittest.TestCase):
+    """Regressions found by the second audit round."""
+
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory()
+        self.tmp = Path(self.td.name)
+
+    def tearDown(self):
+        self.td.cleanup()
+
+    def _base(self, name="b.jpg"):
+        p = make_target(self.tmp / name)
+        subprocess.run(
+            ["exiftool", "-overwrite_original", "-Make=Apple", "-Model=iPhone 15 Pro",
+             "-Software=17.5.1", "-DateTimeOriginal=2024:06:12 14:33:21", str(p)],
+            check=True, capture_output=True)
+        return p
+
+    def test_xmp_creator_list_is_flagged(self):
+        p = self._base()
+        subprocess.run(["exiftool", "-overwrite_original",
+                        "-XMP-dc:Creator=Midjourney", str(p)],
+                       check=True, capture_output=True)
+        r = check(p)
+        self.assertFalse(r["ok"], r["errors"])
+        self.assertTrue(any("Midjourney" in e for e in r["errors"]), r["errors"])
+
+    def test_xmp_create_and_modify_in_future_flagged(self):
+        for index, tag in enumerate(("XMP-xmp:CreateDate", "XMP-xmp:ModifyDate")):
+            p = self._base(f"d{index}.jpg")
+            subprocess.run(["exiftool", "-overwrite_original",
+                            f"-{tag}=2035:01:02 03:04:05", str(p)],
+                           check=True, capture_output=True)
+            r = check(p)
+            self.assertFalse(r["ok"], (tag, r["errors"]))
+            self.assertTrue(any("future" in e for e in r["errors"]), (tag, r["errors"]))
+
+    def test_jpeg_without_eoi_is_flagged(self):
+        p = self._base()
+        raw = p.read_bytes()
+        self.assertEqual(raw[-2:], b"\xff\xd9")
+        p.write_bytes(raw[:-2])
+        r = check(p)
+        self.assertFalse(r["ok"], r["errors"])
+        self.assertTrue(any("EOI" in e or "truncated" in e for e in r["errors"]), r["errors"])
+
+    def test_ifd0_count_bomb_is_flagged(self):
+        p = self._base()
+        raw = bytearray(p.read_bytes())
+        seg = J.find_exif_segment(bytes(raw))
+        tiff = seg.start + 4 + 6
+        endian = "<" if raw[tiff:tiff + 2] == b"II" else ">"
+        off = struct.unpack(endian + "I", bytes(raw[tiff + 4:tiff + 8]))[0]
+        base = tiff + off
+        raw[base:base + 2] = b"\xff\xff"
+        p.write_bytes(bytes(raw))
+        r = check(p)
+        self.assertFalse(r["ok"], r["errors"])
+
+    def test_png_clean_keeps_pixels_byte_identical(self):
+        src = self.tmp / "p.png"
+        Image.new("RGB", (80, 60), (10, 20, 30)).save(src)
+        out = self.tmp / "o.png"
+        clean_file(src, out, "PNG")
+        before = [c.data for c in P.parse(src.read_bytes()) if c.ctype == b"IDAT"]
+        after = [c.data for c in P.parse(out.read_bytes()) if c.ctype == b"IDAT"]
+        self.assertEqual(before, after)
+        self.assertFalse([c for c in P.parse(out.read_bytes()) if c.ctype == b"eXIf"])
+
+    def test_padded_make_is_trimmed_and_pickable(self):
+        p = self.tmp / "s.jpg"
+        make_donor_jpeg(p, make="SAMSUNG            ", model="GT-I9000")
+        from metafix.ingest import from_any
+        pool = Pool(str(self.tmp / "p.sqlite"))
+        try:
+            pool.add(from_any(p.read_bytes()))
+            row = pool.pick(device="SAMSUNG/GT-I9000")
+            self.assertEqual(row["model"], "GT-I9000")
+        finally:
+            pool.close()
+
+    def test_xmp_creatortool_editor_is_rejected(self):
+        p = self.tmp / "c.jpg"
+        Image.new("RGB", (400, 300), (1, 2, 3)).save(p)
+        subprocess.run(
+            ["exiftool", "-overwrite_original",
+             "-XMP-xmp:CreatorTool=Adobe Photoshop 25.0 (Windows)",
+             "-Make=Apple", "-Model=iPhone 15 Pro", "-Software=17.5.1", str(p)],
+            check=True, capture_output=True)
+        from metafix.ingest import from_any
+        self.assertIsNone(from_any(p.read_bytes()))
+
+    # -- third batch: dress-round findings --------------------------------
+
+    def _donor(self, extra, name="dn.jpg"):
+        p = self.tmp / name
+        Image.new("RGB", (800, 600), (90, 110, 130)).save(p, quality=90)
+        subprocess.run(["exiftool", "-overwrite_original",
+                        "-Make=Apple", "-Model=iPhone 15 Pro", "-Software=17.5.1",
+                        "-DateTimeOriginal=2024:06:12 14:33:21", *extra, str(p)],
+                       check=True, capture_output=True)
+        return p
+
+    def _run(self, donor, name="out.jpg", **kw):
+        from metafix.ingest import from_any
+        pool = Pool(str(self.tmp / f"{name}.sqlite"))
+        try:
+            pool.add(from_any(donor.read_bytes()))
+            out = self.tmp / name
+            run_file(make_target(self.tmp / f"t{name}.jpg"), out, pool, seed=3, **kw)
+            return out
+        finally:
+            pool.close()
+
+    def _xmp_payload(self, path: Path) -> bytes:
+        return b"".join(s.payload for s in J.parse(path.read_bytes())
+                        if s.marker == J.APP1 and J.is_xmp(s.payload))
+
+    def test_one_char_image_unique_id_survives(self):
+        out = self._run(self._donor(["-ImageUniqueID=h"]))
+        uid = exif_value(out, "ImageUniqueID")
+        self.assertEqual(len(uid), 1, uid)
+        self.assertNotEqual(uid, "h")
+
+    def test_xmp_gps_follows_random_mode(self):
+        donor = self._donor(["-GPSLatitude=38.5", "-GPSLongitude=-77.0",
+                             "-XMP:GPSLatitude=38,30.0N", "-XMP:GPSLongitude=77,0.0W"])
+        out = self._run(donor, "gps.jpg", gps="random")
+        xmp = self._xmp_payload(out)
+        self.assertNotIn(b"38,30", xmp)
+        self.assertNotIn(b"77,0.0", xmp)
+
+    def test_xmptk_is_not_exiftool(self):
+        out = self._run(self._donor([]))
+        self.assertNotIn(b"Image::ExifTool", self._xmp_payload(out))
+
+    def test_subsec_time_is_patched(self):
+        out = self._run(self._donor(["-SubSecTime=123", "-SubSecTimeOriginal=123",
+                                     "-SubSecTimeDigitized=123"]))
+        self.assertNotEqual(exif_value(out, "SubSecTime"), "123")
+        self.assertNotEqual(exif_value(out, "SubSecTimeOriginal"), "123")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

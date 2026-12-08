@@ -126,7 +126,8 @@ class Pool:
             return "", []
         if "/" in device:
             make, _, model = device.partition("/")
-            return "WHERE lower(make)=lower(?) AND lower(model)=lower(?)", [make.strip(), model.strip()]
+            return ("WHERE lower(trim(make))=lower(?) AND lower(trim(model))=lower(?)",
+                    [make.strip(), model.strip()])
         like = f"%{device.lower()}%"
         return ("WHERE lower(model) LIKE ? OR lower(make) LIKE ? OR lower(id) LIKE ?",
                 [like, like, like])

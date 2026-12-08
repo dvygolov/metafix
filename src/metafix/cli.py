@@ -281,7 +281,11 @@ def main(argv=None) -> int:
         "harvest": cmd_harvest, "pool": cmd_pool, "catalog": cmd_catalog,
         "verify": cmd_verify, "doctor": cmd_doctor,
     }
-    return handlers[a.cmd](a)
+    try:
+        return handlers[a.cmd](a)
+    except LookupError as exc:          # unknown device / donor is user error
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":

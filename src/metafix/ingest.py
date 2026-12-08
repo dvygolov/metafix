@@ -14,7 +14,7 @@ from __future__ import annotations
 import hashlib
 import re
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import List, Optional
 
 from . import exif_tiff as E
 from . import jpeg_segments as J
@@ -86,17 +86,30 @@ def _struct_fp(blob: E.ExifBlob) -> str:
     return hashlib.sha1((brand + "!" + key + "!" + mn).encode()).hexdigest()[:16]
 
 
+def _xmp_creator_tools(packet: bytes) -> List[str]:
+    """CreatorTool appears both as an attribute and as an element."""
+    out = [m.group(1).decode("utf-8", "ignore")
+           for m in re.finditer(rb'CreatorTool\s*=\s*"([^"]*)"', packet, re.I)]
+    out += [m.group(1).decode("utf-8", "ignore")
+            for m in re.finditer(rb"<xmp:CreatorTool>([^<]*)</xmp:CreatorTool>", packet, re.I)]
+    return out
+
+
 def from_segments(exif_seg: bytes, xmp_seg: Optional[bytes] = None,
                   icc_seg: Optional[bytes] = None,
                   source: str = "", allow_edited: bool = False) -> Optional[Donor]:
     if not exif_seg or exif_seg[:2] != b"\xff\xe1" or exif_seg[4:10] != b"Exif\x00\x00":
         return None
     blob = E.ExifBlob.from_app1(exif_seg[4:])
-    make = blob.read_ascii(0x010F) or "Unknown"
-    model = blob.read_ascii(0x0110) or "Unknown"
-    software = blob.read_ascii(0x0131) or ""
+    make = (blob.read_ascii(0x010F) or "Unknown").strip()
+    model = (blob.read_ascii(0x0110) or "Unknown").strip()
+    software = (blob.read_ascii(0x0131) or "").strip()
     if EDITOR_RE.search(software) and not allow_edited:
         return None
+    if xmp_seg and not allow_edited:
+        packet = xmp_seg[4:] if xmp_seg[:2] == b"\xff\xe1" else xmp_seg
+        if any(EDITOR_RE.search(tool) for tool in _xmp_creator_tools(packet)):
+            return None
 
     ptr = blob._exififd_offset()
     ex_tags = {e.tag for e in blob._read_ifd(ptr)} if ptr is not None else set()

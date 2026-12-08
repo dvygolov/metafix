@@ -21,11 +21,11 @@ def coverage(pool: Optional[Pool] = None, path: Optional[str] = None) -> list[di
     donors = pool.list() if pool else []
     rows = []
     for dev in catalog:
-        make = (dev.get("make") or "").lower()
-        model = (dev.get("model") or "").lower()
+        make = (dev.get("make") or "").strip().lower()
+        model = (dev.get("model") or "").strip().lower()
         hit = [d for d in donors
-               if (d.get("make") or "").lower() == make
-               and (d.get("model") or "").lower() == model]
+               if (d.get("make") or "").strip().lower() == make
+               and (d.get("model") or "").strip().lower() == model]
         rows.append({
             "make": dev.get("make"), "model": dev.get("model"),
             "release": dev.get("release"), "platform": dev.get("platform"),
