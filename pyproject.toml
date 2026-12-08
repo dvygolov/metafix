@@ -10,7 +10,9 @@ readme = "README.md"
 requires-python = ">=3.10"
 authors = [{ name = "Yellow Web", email = "team@yellowweb.top" }]
 keywords = ["exif", "metadata", "c2pa", "xmp", "jpeg", "png", "privacy", "forensics"]
+license = { text = "MIT" }
 classifiers = [
+    "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
     "Topic :: Multimedia :: Graphics",
     "Topic :: Security",

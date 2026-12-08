@@ -21,9 +21,11 @@ $ metafix verify out.jpg --require-exif
 ## Install
 
 ```bash
-pipx install .          # or: pip install .
+pipx install git+https://github.com/dvygolov/metafix.git
 metafix doctor
 ```
+
+From a local checkout use `pipx install .` instead.
 
 `exiftool` is optional but recommended; `metafix verify` uses it for the full
 check set and falls back to the pure-Python engine if it is missing.
