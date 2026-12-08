@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+*.egg-info/
+.venv/
+build/
+dist/
+out/
+
+# Donor metadata is personal and must never be published. The live pool lives in
+# the user's data dir; this covers a legacy/working bank inside the repo.
+donors/
+private/

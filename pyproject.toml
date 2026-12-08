@@ -1,0 +1,40 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "metafix"
+version = "0.1.0"
+description = "Byte-faithful image metadata cleaning and camera-donor re-dressing (JPEG/PNG)"
+readme = "README.md"
+requires-python = ">=3.10"
+authors = [{ name = "TBD" }]
+keywords = ["exif", "metadata", "c2pa", "xmp", "jpeg", "png", "privacy", "forensics"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Topic :: Multimedia :: Graphics",
+    "Topic :: Security",
+]
+dependencies = ["pillow>=10.0"]
+
+[project.urls]
+Homepage = "https://example.invalid/metafix"
+
+[project.scripts]
+metafix = "metafix.cli:main"
+
+[project.optional-dependencies]
+dev = ["pytest>=7", "ruff>=0.5"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+metafix = ["data/*.json"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
